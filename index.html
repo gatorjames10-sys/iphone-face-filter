@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Live Face Filter</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px;
+      background: #111;
+      color: #fff;
+      font-family: Arial, sans-serif;
+      text-align: center;
+    }
+    h1 { font-size: 24px; }
+    #stage {
+      width: 100%;
+      max-width: 520px;
+      margin: 18px auto;
+      background: #222;
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    canvas { display: block; width: 100%; height: auto; }
+    button {
+      padding: 14px 22px;
+      border: 0;
+      border-radius: 10px;
+      background: #fff;
+      color: #111;
+      font-size: 17px;
+      font-weight: 600;
+    }
+    button:disabled { opacity: .6; }
+    #status { min-height: 24px; color: #ccc; font-size: 14px; }
+    video { display: none; }
+  </style>
+</head>
+<body>
+  <h1>Live Face Filter</h1>
+  <p>Allow camera access when Safari asks.</p>
+
+  <video id="video" autoplay playsinline muted></video>
+  <div id="stage"><canvas id="canvas"></canvas></div>
+  <button id="startButton" type="button">Start Camera</button>
+  <p id="status">Camera is off.</p>
+
+  <script type="module">
+    import {
+      FaceDetector,
+      FilesetResolver
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const startButton = document.getElementById("startButton");
+    const statusText = document.getElementById("status");
+
+    // Upload this exact image filename to the same GitHub repository folder.
+    const sticker = new Image();
+    sticker.src = "EE1E7622-317C-4893-ACB0-4B25126AACDD.png";
+
+    let detector = null;
+    let running = false;
+    let starting = false;
+
+    sticker.onload = () => {
+      statusText.textContent = "Face artwork loaded. Tap Start Camera.";
+    };
+    sticker.onerror = () => {
+      statusText.textContent = "Could not load the face image. Check its exact filename in GitHub.";
+    };
+
+    async function startCamera() {
+      if (starting || running) return;
+      starting = true;
+      startButton.disabled = true;
+      statusText.textContent = "Starting camera…";
+
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          throw new Error("Camera access is unavailable. Open this site in Safari using its HTTPS address.");
+        }
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: "user" }
+        });
+
+        video.srcObject = stream;
+        await video.play();
+
+        statusText.textContent = "Loading face detection…";
+        const vision = await FilesetResolver.forVisionTasks(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+        );
+
+        detector = await FaceDetector.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+          },
+          runningMode: "VIDEO"
+        });
+
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        running = true;
+        statusText.textContent = "Camera is running.";
+        startButton.textContent = "Camera Started";
+        requestAnimationFrame(updateFrame);
+      } catch (error) {
+        console.error(error);
+        statusText.textContent = error?.message || "Could not start the camera. Check Safari camera permission and try again.";
+        startButton.disabled = false;
+      } finally {
+        starting = false;
+      }
+    }
+
+    function updateFrame() {
+      if (!running || !detector || video.readyState < 2) {
+        if (running) requestAnimationFrame(updateFrame);
+        return;
+      }
+
+      const width = canvas.width;
+      const height = canvas.height;
+      ctx.clearRect(0, 0, width, height);
+
+      // Mirror the front-camera preview.
+      ctx.save();
+      ctx.translate(width, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(video, 0, 0, width, height);
+      ctx.restore();
+
+      const result = detector.detectForVideo(video, performance.now());
+      if (result.detections.length > 0 && sticker.complete && sticker.naturalWidth > 0) {
+        const box = result.detections[0].boundingBox;
+        const x = width - box.originX - box.width;
+        const y = box.originY;
+        const w = box.width;
+        const h = box.height;
+
+        // Draw the image over the detected face area.
+        ctx.drawImage(sticker, x, y, w, h);
+      }
+
+      requestAnimationFrame(updateFrame);
+    }
+
+    // Module functions aren't global, so connect the button here.
+    startButton.addEventListener("click", startCamera);
+  </script>
+</body>
+</html>
