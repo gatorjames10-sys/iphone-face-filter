@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Wrapped 3D Face Mask</title>
+<style>
+*{box-sizing:border-box}body{margin:0;padding:18px 12px;background:#101114;color:#fff;font-family:Arial,sans-serif;text-align:center}
+h1{font-size:23px;margin:8px}p{color:#c7c7c7;font-size:14px}
+#stage{position:relative;width:min(100%,560px);margin:16px auto;border-radius:16px;overflow:hidden;background:#222}
+canvas{display:block;width:100%;height:auto}#view{position:absolute;inset:0;width:100%;height:100%}
+button{border:0;border-radius:11px;padding:14px 22px;font-size:16px;font-weight:700}
+#status{min-height:24px}
+video{display:none}
+</style>
+</head>
+<body>
+<h1>Wrapped 3D Face Mask</h1>
+<p>Allow camera access. Keep the face image in the same repository folder.</p>
+<video id="video" autoplay playsinline muted></video>
+<div id="stage"><canvas id="camera"></canvas><canvas id="view"></canvas></div>
+<button id="start">Start Camera</button>
+<p id="status">Camera is off.</p>
+
+<script type="module">
+import {FaceLandmarker,FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js";
+
+const video=document.querySelector("#video");
+const cameraCanvas=document.querySelector("#camera");
+const cctx=cameraCanvas.getContext("2d");
+const view=document.querySelector("#view");
+const status=document.querySelector("#status");
+const start=document.querySelector("#start");
+const image=new Image();
+image.src="EE1E7622-317C-4893-ACB0-4B25126AACDD.png";
+
+let landmarker,renderer,scene,cam,faceMesh,geometry,material;
+let raf=false,lastTime=-1,smoothed=null,uvs=null,indices=null;
+const count=478;
+
+// MediaPipe's face mesh tessellation, expressed as landmark-index pairs.
+// The face landmark set is triangulated in its camera-plane projection.
+function makeTriangles(points){
+  // A local Delaunay triangulation is built from the detected face landmarks.
+  // The resulting triangles are then carried in 3D using MediaPipe's z values.
+  const pts=points.map(p=>[p.x,p.y]);
+  const order=pts.map((p,i)=>({p,i})).sort((a,b)=>a.p[0]-b.p[0]||a.p[1]-b.p[1]);
+  const sorted=order.map(o=>o.p);
+  const tri=delaunay(sorted);
+  return Array.from(tri, i=>order[i].i);
+}
+function delaunay(points){
+  // Compact Bowyer-Watson triangulation for the 2D landmark cloud.
+  const pts=points.map(p=>[p[0],p[1]]);
+  const n=pts.length;
+  let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+  for(const p of pts){minX=Math.min(minX,p[0]);minY=Math.min(minY,p[1]);maxX=Math.max(maxX,p[0]);maxY=Math.max(maxY,p[1]);}
+  const d=Math.max(maxX-minX,maxY-minY)||1, mx=(minX+maxX)/2,my=(minY+maxY)/2;
+  pts.push([mx-20*d,my-10*d],[mx,my+20*d],[mx+20*d,my-10*d]);
+  let tris=[[n,n+1,n+2]];
+  const circum=(a,b,c)=>{
+    const A=pts[a],B=pts[b],C=pts[c];
+    const den=2*(A[0]*(B[1]-C[1])+B[0]*(C[1]-A[1])+C[0]*(A[1]-B[1]));
+    if(Math.abs(den)<1e-12)return null;
+    const aa=A[0]*A[0]+A[1]*A[1],bb=B[0]*B[0]+B[1]*B[1],cc=C[0]*C[0]+C[1]*C[1];
+    const x=(aa*(B[1]-C[1])+bb*(C[1]-A[1])+cc*(A[1]-B[1]))/den;
+    const y=(aa*(C[0]-B[0])+bb*(A[0]-C[0])+cc*(B[0]-A[0]))/den;
+    return {x,y,r2:(x-A[0])**2+(y-A[1])**2};
+  };
+  for(let i=0;i<n;i++){
+    const bad=[],edgeMap=new Map();
+    for(let j=0;j<tris.length;j++){const t=tris[j],cc=circum(...t);if(cc&&(pts[i][0]-cc.x)**2+(pts[i][1]-cc.y)**2<=cc.r2+1e-10)bad.push(j);}
+    for(const j of bad){const t=tris[j];for(const [a,b] of [[t[0],t[1]],[t[1],t[2]],[t[2],t[0]]){const k=a<b?a+","+b:b+","+a;edgeMap.set(k,(edgeMap.get(k)||0)+1);}}
+    tris=tris.filter((_,j)=>!bad.includes(j));
+    for(const [k,v] of edgeMap)if(v===1){const [a,b]=k.split(",").map(Number);tris.push([a,b,i]);}
+  }
+  return tris.filter(t=>t.every(i=>i<n)).flat();
+}
+function setupThree(){
+  renderer=new THREE.WebGLRenderer({canvas:view,alpha:true,antialias:true});
+  renderer.setPixelRatio(Math.min(devicePixelRatio||1,2));
+  renderer.setSize(cameraCanvas.width,cameraCanvas.height,false);
+  renderer.setClearColor(0x000000,0);
+  scene=new THREE.Scene();
+  cam=new THREE.OrthographicCamera(-cameraCanvas.width/2,cameraCanvas.width/2,cameraCanvas.height/2,-cameraCanvas.height/2,.1,2000);
+  cam.position.z=1000;
+  geometry=new THREE.BufferGeometry();
+  material=new THREE.MeshBasicMaterial({map:new THREE.Texture(image),transparent:true,side:THREE.DoubleSide,depthTest:false});
+  material.map.colorSpace=THREE.SRGBColorSpace;
+  faceMesh=new THREE.Mesh(geometry,material);
+  faceMesh.frustumCulled=false;
+  scene.add(faceMesh);
+}
+function renderFace(lm){
+  if(!uvs){
+    let minX=1,maxX=0,minY=1,maxY=0;
+    for(const p of lm){minX=Math.min(minX,p.x);maxX=Math.max(maxX,p.x);minY=Math.min(minY,p.y);maxY=Math.max(maxY,p.y);}
+    const sx=Math.max(maxX-minX,.001),sy=Math.max(maxY-minY,.001);
+    uvs=new Float32Array(lm.length*2);
+    for(let i=0;i<lm.length;i++){
+      uvs[2*i]=(lm[i].x-minX)/sx;
+      uvs[2*i+1]=1-(lm[i].y-minY)/sy;
+    }
+    indices=makeTriangles(lm);
+  }
+  if(!smoothed)smoothed=lm.map(p=>({...p}));
+  const pos=new Float32Array(lm.length*3);
+  const k=.48;
+  for(let i=0;i<lm.length;i++){
+    smoothed[i].x+=(lm[i].x-smoothed[i].x)*k;
+    smoothed[i].y+=(lm[i].y-smoothed[i].y)*k;
+    smoothed[i].z+=(lm[i].z-smoothed[i].z)*k;
+    // Mirror x to match the mirrored selfie preview; preserve MediaPipe depth.
+    pos[3*i]=(1-smoothed[i].x)*cameraCanvas.width-cameraCanvas.width/2;
+    pos[3*i+1]=cameraCanvas.height/2-smoothed[i].y*cameraCanvas.height;
+    pos[3*i+2]=-smoothed[i].z*cameraCanvas.width*2.2;
+  }
+  geometry.setAttribute("position",new THREE.BufferAttribute(pos,3));
+  geometry.setAttribute("uv",new THREE.BufferAttribute(uvs,2));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  renderer.render(scene,cam);
+}
+function loop(){
+  if(!raf)return;
+  if(video.readyState>=2){
+    cctx.save();cctx.translate(cameraCanvas.width,0);cctx.scale(-1,1);
+    cctx.drawImage(video,0,0,cameraCanvas.width,cameraCanvas.height);cctx.restore();
+    if(video.currentTime!==lastTime){
+      lastTime=video.currentTime;
+      const r=landmarker.detectForVideo(video,performance.now());
+      if(r.faceLandmarks?.length&&image.complete&&image.naturalWidth){
+        renderFace(r.faceLandmarks[0]);
+      }else if(!r.faceLandmarks?.length){
+        smoothed=null;uvs=null;geometry.setIndex([]);renderer.render(scene,cam);
+      }
+    }
+  }
+  requestAnimationFrame(loop);
+}
+async function startCamera(){
+  start.disabled=true;status.textContent="Starting camera…";
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:"user",width:{ideal:640},height:{ideal:480}}});
+    video.srcObject=stream;await video.play();
+    status.textContent="Loading 3D face tracking…";
+    const vision=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker=await FaceLandmarker.createFromOptions(vision,{
+      baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"},
+      runningMode:"VIDEO",numFaces:1
+    });
+    cameraCanvas.width=video.videoWidth;cameraCanvas.height=video.videoHeight;
+    view.width=cameraCanvas.width;view.height=cameraCanvas.height;
+    setupThree();raf=true;start.textContent="Camera running";status.textContent="Wrapped 3D mesh tracking is on.";
+    requestAnimationFrame(loop);
+  }catch(e){console.error(e);status.textContent=e?.message||"Could not start camera or 3D tracker.";start.disabled=false;}
+}
+start.addEventListener("click",startCamera);
+image.onerror=()=>status.textContent="Face PNG not found. Check the exact filename in GitHub.";
+</script>
+</body>
+</html>
