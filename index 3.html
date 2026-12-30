@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>3D Face Mask</title>
+<style>
+*{box-sizing:border-box}body{margin:0;padding:18px 12px;background:#101114;color:#fff;font-family:Arial,sans-serif;text-align:center}
+h1{font-size:23px;margin:8px}p{color:#c7c7c7;font-size:14px}
+#stage{position:relative;width:min(100%,560px);margin:16px auto;border-radius:16px;overflow:hidden;background:#222}
+canvas{display:block;width:100%;height:auto}#output{position:absolute;inset:0;width:100%;height:100%}
+button{border:0;border-radius:11px;padding:14px 22px;font-size:16px;font-weight:700}
+#status{min-height:24px}
+video{display:none}
+</style>
+</head>
+<body>
+<h1>3D Face Mask</h1>
+<p>Allow camera access. The image is mapped onto a moving 3D face mesh.</p>
+<video id="video" autoplay playsinline muted></video>
+<div id="stage"><canvas id="base"></canvas><canvas id="output"></canvas></div>
+<button id="start">Start Camera</button>
+<p id="status">Camera is off.</p>
+<script type="module">
+import {FaceLandmarker,FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js";
+import Delaunator from "https://cdn.jsdelivr.net/npm/delaunator@5.0.1/index.js";
+
+const video=document.querySelector("#video");
+const base=document.querySelector("#base"), bctx=base.getContext("2d");
+const output=document.querySelector("#output");
+const status=document.querySelector("#status"), start=document.querySelector("#start");
+const image=new Image();
+image.src="EE1E7622-317C-4893-ACB0-4B25126AACDD.png";
+
+let landmarker,renderer,scene,camera,mesh,geometry,texture,raf=false,lastTime=-1;
+let smoothPoints=null;
+
+function setupThree(){
+  renderer=new THREE.WebGLRenderer({canvas:output,alpha:true,antialias:true});
+  renderer.setPixelRatio(Math.min(devicePixelRatio||1,2));
+  renderer.setSize(base.width,base.height,false);
+  renderer.setClearColor(0x000000,0);
+  scene=new THREE.Scene();
+  camera=new THREE.OrthographicCamera(-base.width/2,base.width/2,base.height/2,-base.height/2,.1,2000);
+  camera.position.z=1000;
+  texture=new THREE.Texture(image);
+  texture.colorSpace=THREE.SRGBColorSpace;
+  texture.needsUpdate=true;
+  geometry=new THREE.BufferGeometry();
+  const material=new THREE.MeshBasicMaterial({map:texture,transparent:true,side:THREE.DoubleSide,depthTest:false});
+  mesh=new THREE.Mesh(geometry,material);
+  mesh.frustumCulled=false;
+  scene.add(mesh);
+}
+
+function smoothLandmarks(points){
+  if(!smoothPoints){smoothPoints=points.map(p=>({...p}));return smoothPoints;}
+  const k=.42;
+  points.forEach((p,i)=>{smoothPoints[i].x+=(p.x-smoothPoints[i].x)*k;smoothPoints[i].y+=(p.y-smoothPoints[i].y)*k;smoothPoints[i].z+=(p.z-smoothPoints[i].z)*k;});
+  return smoothPoints;
+}
+
+function updateMask(landmarks){
+  const pts=smoothLandmarks(landmarks);
+  const count=pts.length;
+  let minX=1,maxX=0,minY=1,maxY=0;
+  for(const p of pts){minX=Math.min(minX,p.x);maxX=Math.max(maxX,p.x);minY=Math.min(minY,p.y);maxY=Math.max(maxY,p.y);}
+  const spanX=Math.max(maxX-minX,.001),spanY=Math.max(maxY-minY,.001);
+  const positions=new Float32Array(count*3),uvs=new Float32Array(count*2);
+  const coords=[];
+  for(let i=0;i<count;i++){
+    const p=pts[i];
+    const x=(1-p.x)*base.width-base.width/2;
+    const y=base.height/2-p.y*base.height;
+    // MediaPipe z is relative depth; scale it to give the mesh curvature.
+    const z=-p.z*base.width*1.7;
+    positions.set([x,y,z],i*3);
+    const u=(p.x-minX)/spanX;
+    const v=1-(p.y-minY)/spanY;
+    uvs.set([u,v],i*2);
+    coords.push([p.x,p.y]);
+  }
+  const triangles=Delaunator.from(coords).triangles;
+  geometry.setAttribute("position",new THREE.BufferAttribute(positions,3));
+  geometry.setAttribute("uv",new THREE.BufferAttribute(uvs,2));
+  geometry.setIndex(Array.from(triangles));
+  geometry.computeVertexNormals();
+  geometry.attributes.position.needsUpdate=true;
+  geometry.attributes.uv.needsUpdate=true;
+  geometry.computeBoundingSphere();
+  texture.needsUpdate=true;
+  renderer.render(scene,camera);
+}
+
+function draw(){
+  if(!raf)return;
+  if(video.readyState>=2){
+    bctx.save();
+    bctx.translate(base.width,0);bctx.scale(-1,1);
+    bctx.drawImage(video,0,0,base.width,base.height);
+    bctx.restore();
+    if(video.currentTime!==lastTime){
+      lastTime=video.currentTime;
+      const result=landmarker.detectForVideo(video,performance.now());
+      if(result.faceLandmarks?.length && image.complete && image.naturalWidth){
+        updateMask(result.faceLandmarks[0]);
+      }else{
+        smoothPoints=null;
+        renderer.clear();
+      }
+    }
+  }
+  requestAnimationFrame(draw);
+}
+
+async function startCamera(){
+  start.disabled=true;status.textContent="Starting camera…";
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:"user",width:{ideal:640},height:{ideal:480}}});
+    video.srcObject=stream;await video.play();
+    status.textContent="Loading 3D face tracking…";
+    const vision=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker=await FaceLandmarker.createFromOptions(vision,{
+      baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"},
+      runningMode:"VIDEO",numFaces:1,outputFaceBlendshapes:false
+    });
+    base.width=video.videoWidth;base.height=video.videoHeight;
+    output.width=base.width;output.height=base.height;
+    setupThree();
+    raf=true;start.textContent="Camera running";
+    status.textContent="3D mask tracking is on.";
+    requestAnimationFrame(draw);
+  }catch(e){
+    console.error(e);status.textContent=e?.message||"Camera or 3D tracker failed to load.";
+    start.disabled=false;
+  }
+}
+start.addEventListener("click",startCamera);
+image.onerror=()=>status.textContent="Could not load the face PNG. Check its exact filename in GitHub.";
+</script>
+</body>
+</html>
